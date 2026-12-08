@@ -1,129 +1,117 @@
-# Air Quality Europe — Domoticz
+# Air Quality Europe for Domoticz
 
-Versiunea **1.0.0**, pentru testare în Domoticz.
+Display the current European Air Quality Index (AQI) and six pollutant concentrations for a location of your choice. Each hardware instance monitors one location. Sensor names and status messages are available in English and Romanian.
 
-Calitatea aerului pentru o locație definită prin latitudine și longitudine. Interfața senzorilor este disponibilă în română și engleză. Poți adăuga mai multe instanțe hardware pentru locații diferite.
+Version **1.0.0** uses CAMS ENSEMBLE estimates supplied by Open-Meteo. The regional model covers grid cells of roughly 11 km, so readings may differ from a nearby monitoring station, especially near traffic or smoke.
 
-Date: [Open-Meteo](https://open-meteo.com/) / **CAMS ENSEMBLE**. Sunt estimări de model pentru o celulă de aproximativ 11 km, nu măsurători de la o stație instalată la adresa ta. Modelul este regional: poate să nu surprindă fumul, traficul sau alte surse de poluare strict locale.
+## Installation
 
-## Senzori creați
+You need Domoticz with Python 3 plugin support, internet access over HTTPS and an accurate system clock. Python 3.9 or later is recommended. The plugin uses the Python standard library and requires no additional packages.
 
-| Unit | Senzor | Tip Domoticz | Unitate |
-|---|---|---|---|
-| 1 | Calitatea aerului | Alert | Categorie + valoare AQI |
-| 2 | AQI european | Custom | AQI |
-| 3 | PM2.5 | Custom | µg/m³ |
-| 4 | PM10 | Custom | µg/m³ |
-| 5 | NO₂ | Custom | µg/m³ |
-| 6 | O₃ | Custom | µg/m³ |
-| 7 | SO₂ | Custom | µg/m³ |
-| 8 | CO | Custom | µg/m³ |
-| 9 | Detalii aer | Text | Rezumat, ora datelor în UTC și sursa |
-
-CO înseamnă monoxid de carbon, nu CO₂. AQI european este un indice, nu un procent. Valorile numerice pot fi folosite în graficele și automatizările Domoticz. Versiunea aceasta afișează condițiile estimate pentru ora curentă, fără senzori separați pentru mâine.
-
-## Instalare pe Raspberry Pi / Linux
-
-Necesită Domoticz cu suport Python 3 și HTTPS funcțional, acces la internet și ora sistemului corectă. Recomandat Python 3.9 sau mai nou. Nu necesită `pip`, biblioteci externe ori mediu virtual și nu modifică dependențele altor pluginuri.
-
-1. Dezarhivează arhiva. Copiază folderul **AirQualityEurope** în folderul `plugins` al instalării Domoticz, astfel încât fișierul să fie:
-
-   ```text
-   /home/pi/domoticz/plugins/AirQualityEurope/plugin.py
-   ```
-
-   Adaptează calea dacă Domoticz este instalat în altă parte. Evită un folder suplimentar între `AirQualityEurope` și `plugin.py`.
-
-2. Repornește Domoticz:
+1. From your Domoticz plugins directory, clone the repository. Adjust the path if you installed Domoticz elsewhere.
 
    ```bash
-   sudo systemctl restart domoticz
+   cd ~/domoticz/plugins
+   git clone https://github.com/blooesky/Domoticz-AirQualityEurope.git AirQualityEurope
    ```
 
-3. În **Setup → Settings**, permite temporar adăugarea de dispozitive noi, dacă opțiunea este dezactivată.
-4. În **Setup → Hardware**, adaugă tipul **Air Quality Europe - Open-Meteo / CAMS**.
-5. Configurează coordonatele și apasă **Add**. Cei 9 senzori vor fi creați automat și marcați ca utilizați. Îi găsești la **Utility** și **Setup → Devices**.
+   For a ZIP installation, extract the files so that the plugin is located at `~/domoticz/plugins/AirQualityEurope/plugin.py`.
 
-La acest hardware, lasă **Data Timeout = Disabled**, deoarece pluginul gestionează singur expirarea și reconectarea. Un timeout hardware mai mic decât intervalul de actualizare poate provoca reporniri inutile.
+2. Restart Domoticz with `sudo systemctl restart domoticz`.
+3. In **Setup → Settings**, temporarily enable **Accept new Hardware Devices** if necessary.
+4. In **Setup → Hardware**, select **Air Quality Europe - Open-Meteo / CAMS**, give the hardware a name and configure it using the settings below. Select **English** for English sensor names on first creation.
+5. Click **Add**. The plugin creates nine devices and marks them as used. Find them under **Utility** or **Setup → Devices**.
 
-## Configurare
+Leave the hardware **Data Timeout** set to **Disabled**. The plugin handles connection failures and stale data itself. A hardware timeout shorter than the refresh interval can cause unnecessary restarts.
 
-| Câmp | Comportament |
+## Settings
+
+| Field | Description |
 |---|---|
-| Latitudine | Coordonată WGS84; acceptă punct sau virgulă zecimală |
-| Longitudine | Coordonată WGS84; est pozitiv, vest negativ |
-| Actualizare | Minute, între 15 și 1440; implicit 60 |
-| Limba senzorilor | Română implicit; English opțional |
-| Debug | Log suplimentar pentru diagnostic |
+| Latitude and longitude | Enter both WGS84 coordinates, or leave both blank to use **Setup → Settings → Location**. Decimal points and commas are accepted. Longitude is positive east of Greenwich and negative west of it. |
+| Refresh interval | 15 to 1,440 minutes. Default is 60 minutes. |
+| Sensor language | Romanian (default) or English. Changing the language updates status text. Existing device names are preserved and can be renamed manually. |
+| Debug | Enables additional diagnostic logging. |
 
-- Introdu **ambele** coordonate pentru o locație manuală.
-- Dacă ambele sunt goale, pluginul încearcă locația din **Setup → Settings → Location**. Dacă nu o poate citi, completează coordonatele manual în hardware.
-- Nu există coordonate implicite și nici localizare automată după IP.
-- Coordonatele sunt trimise către Open-Meteo pentru interogare.
-- Domeniul CAMS Europe este aproximativ 30–72° N și −25–45° E; pluginul refuză coordonate în afara acestuia. Acoperirea nu urmează frontierele țărilor.
-- Exemplu strict orientativ pentru București: `44.4268`, `26.1025`. Folosește coordonatele locației dorite.
-- Modificarea limbii schimbă textele de stare. Numele senzorilor existenți sunt păstrate pentru a nu suprascrie denumirile personalizate; le poți redenumi manual.
+Coordinates are sent to Open-Meteo. The plugin has no default coordinates and does not infer a location from your IP address. If it cannot read the Domoticz location, enter both coordinates manually. The supported bounds are 30°–72° N and 25° W–45° E. For example, use latitude `44.4268` and longitude `26.1025` for central Bucharest.
 
-## Indice și alertă
+## Devices
 
-Pluginul folosește direct AQI european furnizat de API, fără să calculeze un indice din praguri locale proprii.
-
-| AQI | Categorie RO | English | Nivel alertă Domoticz |
+| Unit ID | Reading | Domoticz type | Value |
 |---|---|---|---|
-| 0–20 | Bună | Good | 1 — verde |
-| >20–40 | Acceptabilă | Fair | 1 — verde |
-| >40–60 | Moderată | Moderate | 2 — galben |
-| >60–80 | Slabă | Poor | 3 — portocaliu |
-| >80–100 | Foarte slabă | Very poor | 4 — roșu |
-| >100 | Extrem de slabă | Extremely poor | 4 — roșu |
+| 1 | Air quality | Alert | Category and AQI value |
+| 2 | European AQI | Custom | Numeric index |
+| 3 | PM2.5 | Custom | µg/m³ |
+| 4 | PM10 | Custom | µg/m³ |
+| 5 | Nitrogen dioxide (NO₂) | Custom | µg/m³ |
+| 6 | Ozone (O₃) | Custom | µg/m³ |
+| 7 | Sulphur dioxide (SO₂) | Custom | µg/m³ |
+| 8 | Carbon monoxide (CO) | Custom | µg/m³ |
+| 9 | Air quality details | Text | Summary, sample time in UTC and data source |
 
-Domoticz are mai puține niveluri colorate decât cele șase categorii AQI; textul păstrează categoria exactă. Nivelul 0 nu este folosit pentru a reprezenta date lipsă.
+The sensors report estimates for the current hour. Use the numeric readings for graphs, notifications and automations in Domoticz. Check sensor availability before acting on a reading.
 
-## Actualizare și erori
+## Understanding the alert
 
-Prima cerere pornește la activarea hardware-ului. Următoarele se fac la intervalul configurat, implicit **60 minute**. Interogarea folosește conexiunile asincrone native Domoticz, fără threaduri suplimentare sau așteptare blocantă în callbacks.
+The plugin uses the European AQI returned by Open-Meteo. The number is an index, not a percentage. The alert text reports the full category even when two categories share a Domoticz colour.
 
-O interogare mai frecventă nu garantează date noi. Rezoluția temporală a modelului european este orară; rulările modelului și interogările pluginului au ritmuri diferite.
+| European AQI | Category | Domoticz alert |
+|---|---|---|
+| 0–20 | Good | 1 · Green |
+| >20 to 40 | Fair | 1 · Green |
+| >40 to 60 | Moderate | 2 · Yellow |
+| >60 to 80 | Poor | 3 · Orange |
+| >80 to 100 | Very poor | 4 · Red |
+| >100 | Extremely poor | 4 · Red |
 
-- La răspuns valid, valorile schimbate sunt actualizate. Valorile identice primesc `Touch()` pentru a confirma că senzorul este încă activ, fără evenimente suplimentare de schimbare.
-- La eroare HTTP, lipsă internet sau răspuns invalid, valorile anterioare sunt păstrate și senzorii sunt marcați `TimedOut` în Domoticz. **Valorile păstrate nu trebuie interpretate ca date actuale.**
-- O valoare lipsă sau o unitate neașteptată marchează doar senzorul afectat ca indisponibil. Nu este înlocuită cu zero.
-- Răspunsurile cu ora datelor mai veche de 2 ore sau cu peste 15 minute în viitor sunt respinse. Intervalele de interogare mari păstrează ultima probă între cereri; ora probei este vizibilă în senzorul text.
-- Reîncercări la aproximativ 5, 10, 20, 40 și maximum 80 minute, fără a depăși intervalul configurat. La revenirea datelor valide, senzorii disponibili ies automat din timeout.
-- Nu șterge și nu recreează senzorii existenți la repornire. Dacă ai șters manual un senzor, repornește hardware-ul pentru recreare.
+## Refresh and availability
 
-Pluginul nu trimite notificări direct. Poți configura notificări/automatizări în Domoticz folosind AQI, poluanții sau alerta. În automatizări, verifică și disponibilitatea senzorilor.
+The first request starts when the hardware is enabled. Subsequent requests use the configured interval and the native asynchronous Domoticz connection. The European model provides hourly values, so polling more frequently can return the same sample.
 
-## Actualizare manuală
+- Changed readings update the device. Identical readings receive a Domoticz `Touch()` to refresh activity without generating a change event.
+- A failed request retains the previous readings and marks devices as timed out. Treat retained readings as historical. A missing value or unexpected unit marks only the affected reading unavailable.
+- The plugin rejects samples older than two hours or more than 15 minutes in the future. With long refresh intervals, check the UTC sample time on the text device.
+- Requests retry after approximately 5, 10, 20, 40 and then 80 minutes, capped at the configured refresh interval. Available sensors recover automatically after a valid response.
+- Restarting the hardware preserves existing devices and recreates any missing ones.
 
-Înlocuiește `plugin.py` în același folder și repornește Domoticz. Păstrează hardware-ul existent pentru continuitatea IDX-urilor și a istoricului. O instalare din ZIP nu este un repository Git; `git pull` nu funcționează în acel folder decât dacă instalarea a fost făcută ulterior prin `git clone`.
+## Updating
 
-## Depanare
+For an installation made with the clone command above, run these commands as the user who owns the plugin directory:
 
-- **Nu apare tipul hardware:** verifică locația exactă a `plugin.py`, suportul Python și logul după restart.
-- **Lipsesc coordonatele:** introdu-le pe ambele manual sau verifică locația Domoticz.
-- **HTTP 429:** limita serviciului a fost atinsă; păstrează un interval mai mare și așteaptă reîncercarea.
-- **Date expirate:** verifică data/ora Raspberry Pi și sincronizarea NTP.
-- **Conexiune eșuată:** verifică DNS și accesul HTTPS către `air-quality-api.open-meteo.com:443`.
-- **Senzori inexistenți:** verifică opțiunea de acceptare a dispozitivelor noi și logul Domoticz.
+```bash
+cd ~/domoticz/plugins/AirQualityEurope
+git pull --ff-only
+sudo systemctl restart domoticz
+```
 
-## Validare
+For a ZIP installation, replace `plugin.py` in the same directory and restart Domoticz. Keep the existing hardware entry to preserve device IDs and history.
 
-Au fost verificate cererea reală către API pentru București, sintaxa Python/XML și testele automate cu un simulator al interfeței Domoticz. Testele acoperă coordonate, praguri AQI, valori lipsă, răspunsuri invalide, timeout, recuperare și păstrarea senzorilor. **Nu a fost rulat într-o instanță Domoticz reală în acest mediu; este necesar testul pe serverul tău.**
+## Troubleshooting
 
-Pentru rularea testelor offline, din folderul pluginului:
+| Symptom | What to check |
+|---|---|
+| Hardware type missing | Verify the location of `plugin.py`, Python plugin support and the Domoticz log after restart. |
+| Missing coordinates | Enter both coordinates or configure the Domoticz location. |
+| HTTP 429 | Increase the refresh interval and allow time for the service to accept requests again. |
+| Stale data | Check the system clock and NTP synchronisation. |
+| Connection failure | Verify DNS and HTTPS access to `air-quality-api.open-meteo.com` on port 443. |
+| Devices missing | Enable new hardware devices, restart the hardware and check the log. |
+
+## Testing
+
+Run the offline tests from the plugin directory:
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-## Surse și atribuire
+The tests use a simulated Domoticz interface and cover coordinates, AQI thresholds, missing values, invalid responses, timeouts, recovery and device preservation. Verify operation on your own Domoticz installation.
 
-Date furnizate de **CAMS ENSEMBLE** prin **Open-Meteo**:
+## Data sources and terms
 
-- [Documentația Open-Meteo Air Quality API](https://open-meteo.com/en/docs/air-quality-api)
+Air quality data is provided by **CAMS ENSEMBLE** through **Open-Meteo**. This version uses the public endpoint for non-commercial use without an API key. For commercial use, consult the provider's terms and endpoint requirements.
+
+- [Open-Meteo Air Quality API](https://open-meteo.com/en/docs/air-quality-api)
 - [CAMS European air quality forecasts](https://ads.atmosphere.copernicus.eu/datasets/cams-europe-air-quality-forecasts)
-- [Condițiile Open-Meteo](https://open-meteo.com/en/terms)
-- [Documentația pluginurilor Python Domoticz](https://wiki.domoticz.com/Developing_a_Python_plugin)
-
-Pluginul folosește endpointul public fără cheie, destinat utilizării necomerciale conform condițiilor Open-Meteo. Pentru utilizare comercială trebuie verificat un plan și un endpoint corespunzător; această versiune nu configurează abonamente comerciale.
+- [Open-Meteo terms](https://open-meteo.com/en/terms)
+- [Domoticz Python plugin documentation](https://wiki.domoticz.com/Developing_a_Python_plugin)
