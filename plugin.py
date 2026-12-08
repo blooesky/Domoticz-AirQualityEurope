@@ -1,0 +1,369 @@
+# -*- coding: utf-8 -*-
+"""
+<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.0" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
+    <description>
+        <h2>Calitatea aerului în Europa / Air Quality Europe</h2>
+        <p>AQI european și poluanți estimați de modelul CAMS Europe prin Open-Meteo. Nu sunt măsurători de la o stație locală.</p>
+        <p>Introduceți ambele coordonate sau lăsați ambele câmpuri goale pentru locația din Domoticz. Fără cheie API, pentru utilizare necomercială.</p>
+        <p>European AQI and pollutant concentrations are estimates from CAMS Europe via Open-Meteo, rather than local station measurements.</p>
+        <p>Enter both coordinates or leave both blank to use the Domoticz location. No API key is required for non-commercial use.</p>
+        <p><a href="https://github.com/blooesky/Domoticz-AirQualityEurope">GitHub: Domoticz-AirQualityEurope</a></p>
+    </description>
+    <params>
+        <param field="Mode1" label="Latitudine / Latitude (gol / blank = Domoticz)" width="220px" required="false" default=""/>
+        <param field="Mode2" label="Longitudine / Longitude (gol / blank = Domoticz)" width="220px" required="false" default=""/>
+        <param field="Mode3" label="Actualizare / Refresh (minute: 15-1440)" width="100px" required="true" default="60"/>
+        <param field="Mode4" label="Limba senzorilor / Sensor language" width="150px">
+            <options>
+                <option label="Română" value="ro" default="true"/>
+                <option label="English" value="en"/>
+            </options>
+        </param>
+        <param field="Mode6" label="Debug" width="100px">
+            <options>
+                <option label="Nu / No" value="0" default="true"/>
+                <option label="Da / Yes" value="1"/>
+            </options>
+        </param>
+    </params>
+</plugin>
+"""
+
+import datetime
+import json
+import math
+import time
+from urllib.parse import urlencode
+
+import Domoticz
+
+VERSION = "1.0.0"
+HOST = "air-quality-api.open-meteo.com"
+# Stable unit IDs: do not reorder when adding sensors.
+POLLUTANTS = (
+    (3, "pm2_5", "PM2.5"),
+    (4, "pm10", "PM10"),
+    (5, "nitrogen_dioxide", "NO₂"),
+    (6, "ozone", "O₃"),
+    (7, "sulphur_dioxide", "SO₂"),
+    (8, "carbon_monoxide", "CO"),
+)
+VARIABLES = ("european_aqi",) + tuple(p[1] for p in POLLUTANTS)
+LABELS = {
+    "ro": ("Bună", "Acceptabilă", "Moderată", "Slabă", "Foarte slabă", "Extrem de slabă"),
+    "en": ("Good", "Fair", "Moderate", "Poor", "Very poor", "Extremely poor"),
+}
+
+
+def valid_number(value):
+    """Missing/negative/non-finite values never become a reassuring zero."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) and value >= 0 else None
+
+
+def category(aqi):
+    # API bands: 0..20, >20..40, >40..60, >60..80, >80..100, >100.
+    for index, limit in enumerate((20, 40, 60, 80, 100)):
+        if aqi <= limit:
+            return index
+    return 5
+
+
+def number_text(value):
+    return ("%.2f" % value).rstrip("0").rstrip(".")
+
+
+def coordinates(parameters, settings):
+    lat = str(parameters.get("Mode1", "")).strip()
+    lon = str(parameters.get("Mode2", "")).strip()
+    if bool(lat) != bool(lon):
+        raise ValueError("Completați ambele coordonate / Enter both coordinates")
+    if not lat:
+        # Domoticz stores the Location preference as "latitude;longitude".
+        location = settings.get("Location", "")
+        if isinstance(location, str) and ";" in location:
+            parts = location.split(";")
+            if len(parts) != 2:
+                raise ValueError("Locație Domoticz invalidă / Invalid Domoticz location")
+            lat, lon = (part.strip() for part in parts)
+        elif isinstance(location, dict):
+            lat = str(location.get("Latitude", "")).strip()
+            lon = str(location.get("Longitude", "")).strip()
+        else:
+            lat = str(settings.get("LocationLatitude", "")).strip()
+            lon = str(settings.get("LocationLongitude", "")).strip()
+    if not lat or not lon:
+        raise ValueError("Lipsesc coordonatele. Completați latitudinea și longitudinea / Coordinates missing")
+    try:
+        lat, lon = float(lat.replace(",", ".")), float(lon.replace(",", "."))
+    except ValueError:
+        raise ValueError("Coordonate invalide / Invalid coordinates")
+    if not math.isfinite(lat) or not math.isfinite(lon):
+        raise ValueError("Coordonate invalide / Invalid coordinates")
+    # Bounding domain of CAMS Europe, not political borders of Europe.
+    if not (30 <= lat <= 72 and -25 <= lon <= 45):
+        raise ValueError("În afara domeniului CAMS Europe (30..72 N, -25..45 E) / Outside CAMS Europe domain")
+    return lat, lon
+
+
+def parse_current(payload, now):
+    if not isinstance(payload, dict) or payload.get("error"):
+        raise ValueError("Răspuns API invalid / Invalid API response")
+    current = payload.get("current")
+    units = payload.get("current_units")
+    if not isinstance(current, dict) or not isinstance(units, dict):
+        raise ValueError("Lipsesc datele curente / Missing current data")
+    stamp = valid_number(current.get("time"))
+    if units.get("time") != "unixtime" or stamp is None:
+        raise ValueError("Ora datelor este invalidă / Invalid data timestamp")
+    if now - stamp > 7200 or stamp - now > 900:
+        raise ValueError("Date expirate sau ora sistemului incorectă / Stale data or incorrect system clock")
+    values = {}
+    for key in VARIABLES:
+        value = valid_number(current.get(key))
+        unit = units.get(key, "").replace("μ", "µ")
+        expected = "EAQI" if key == "european_aqi" else "µg/m³"
+        values[key] = value if unit == expected else None
+    if not any(value is not None for value in values.values()):
+        raise ValueError("Nu există valori disponibile pentru coordonate / No data available for coordinates")
+    return stamp, values
+
+
+class BasePlugin:
+    def __init__(self):
+        self.connection = None
+        self.pending = False
+        self.started_at = 0
+        self.next_poll = 0
+        self.failures = 0
+        self.interval = 3600
+        self.language = "ro"
+        self.enabled = False
+        self.debug = False
+        self.location = None
+        self.last_sample = None
+        self.error_message = None
+
+    def onStart(self):
+        self.language = Parameters.get("Mode4", "ro")
+        if self.language not in LABELS:
+            self.language = "ro"
+        self.debug = Parameters.get("Mode6", "0") == "1"
+        Domoticz.Heartbeat(10)
+        try:
+            minutes = int(Parameters.get("Mode3", "60") or "60")
+            if not 15 <= minutes <= 1440:
+                raise ValueError("Interval permis: 15-1440 minute / Allowed interval: 15-1440 minutes")
+            self.interval = minutes * 60
+            self.create_devices()
+            self.mark_unavailable()
+            self.enabled = True
+            self.request()
+            Domoticz.Log("Air Quality Europe v%s; refresh %s min; Open-Meteo / CAMS ENSEMBLE" % (VERSION, minutes))
+        except Exception as exc:
+            self.enabled = False
+            self.mark_unavailable()
+            Domoticz.Error(str(exc))
+
+    def create_devices(self):
+        ro = self.language == "ro"
+        definitions = [
+            (1, "Calitatea aerului" if ro else "Air quality", "Alert", None),
+            (2, "AQI european" if ro else "European AQI", "Custom", "AQI"),
+        ]
+        definitions.extend((unit, label, "Custom", "µg/m³") for unit, _, label in POLLUTANTS)
+        definitions.append((9, "Detalii aer" if ro else "Air details", "Text", None))
+        for unit, name, type_name, axis_unit in definitions:
+            if unit not in Devices:
+                kwargs = {"Name": name, "Unit": unit, "TypeName": type_name, "Used": 1}
+                if axis_unit:
+                    kwargs["Options"] = {"Custom": "1;" + axis_unit}
+                Domoticz.Device(**kwargs).Create()
+                if unit not in Devices:
+                    raise RuntimeError("Nu se pot crea senzorii. Activați Accept new Hardware Devices / Enable Accept new Hardware Devices")
+
+    def update(self, unit, nvalue, text):
+        device = Devices.get(unit)
+        if device is None:
+            return
+        if device.nValue != nvalue or device.sValue != text or device.TimedOut:
+            device.Update(nValue=nvalue, sValue=text, TimedOut=0)
+        else:
+            # Refresh last-seen without firing events or changing the value.
+            device.Touch()
+
+    def mark_unavailable(self, units=None):
+        for unit in (units if units is not None else range(1, 10)):
+            device = Devices.get(unit)
+            if device is not None and not device.TimedOut:
+                device.Update(nValue=device.nValue, sValue=device.sValue, TimedOut=1, SuppressTriggers=True)
+
+    def close_connection(self):
+        connection = self.connection
+        self.connection = None
+        self.pending = False
+        if connection is not None:
+            try:
+                connection.Disconnect()
+            except Exception:
+                pass
+
+    def fail(self, message):
+        self.close_connection()
+        self.mark_unavailable()
+        self.failures += 1
+        delay = min(self.interval, 300 * (2 ** min(self.failures - 1, 4)))
+        self.next_poll = time.monotonic() + delay
+        if message != self.error_message or self.debug:
+            Domoticz.Error("Air Quality Europe: %s; retry %s s" % (message, delay))
+        self.error_message = message
+
+    def request(self):
+        if self.pending or not self.enabled:
+            return
+        try:
+            location = coordinates(Parameters, Settings)
+            if self.location != location:
+                self.mark_unavailable()
+                self.last_sample = None
+            self.location = location
+            query = urlencode({
+                "latitude": location[0], "longitude": location[1],
+                "current": ",".join(VARIABLES), "domains": "cams_europe",
+                "timeformat": "unixtime", "timezone": "GMT",
+            })
+            self.path = "/v1/air-quality?" + query
+            self.pending = True
+            self.started_at = time.monotonic()
+            self.connection = Domoticz.Connection(
+                Name="CAMS Europe", Transport="TCP/IP", Protocol="HTTPS", Address=HOST, Port="443")
+            self.connection.Connect(Timeout=20000)
+        except Exception as exc:
+            self.fail(str(exc))
+
+    def onConnect(self, connection, status, description):
+        if connection is not self.connection or not self.pending:
+            return
+        if status != 0:
+            self.fail("Conectare eșuată / Connection failed: %s" % description)
+            return
+        try:
+            connection.Send({"Verb": "GET", "URL": self.path, "Headers": {
+                "Host": HOST, "Accept": "application/json", "Accept-Encoding": "identity",
+                "User-Agent": "Domoticz-AirQualityEurope/" + VERSION, "Connection": "close",
+            }})
+        except Exception as exc:
+            self.fail(str(exc))
+
+    def onMessage(self, connection, data):
+        if connection is not self.connection or not self.pending:
+            return
+        try:
+            status = str(data.get("Status", ""))
+            if status != "200":
+                raise ValueError("HTTP " + status)
+            body = data.get("Data", b"")
+            if len(body) > 1024 * 1024:
+                raise ValueError("Răspuns prea mare / Response too large")
+            if isinstance(body, bytes):
+                body = body.decode("utf-8")
+            stamp, values = parse_current(json.loads(body), time.time())
+            self.apply_values(stamp, values)
+            self.last_sample = stamp
+            self.close_connection()
+            if self.failures:
+                Domoticz.Log("Air Quality Europe: conexiune restabilită / Connection restored")
+            self.failures = 0
+            self.error_message = None
+            self.next_poll = time.monotonic() + self.interval
+            if self.debug:
+                Domoticz.Log("Air Quality Europe: date actualizate / Data updated")
+        except Exception as exc:
+            self.fail(str(exc))
+
+    def apply_values(self, stamp, values):
+        ro = self.language == "ro"
+        aqi = values["european_aqi"]
+        if aqi is None:
+            self.mark_unavailable((1, 2))
+            quality = "AQI indisponibil" if ro else "AQI unavailable"
+        else:
+            index = category(aqi)
+            quality = LABELS[self.language][index]
+            # Domoticz has five alert levels, AQI has six bands.
+            severity = (1, 1, 2, 3, 4, 4)[index]
+            self.update(1, severity, "%s | AQI %s" % (quality, number_text(aqi)))
+            self.update(2, 0, number_text(aqi))
+        details = [quality]
+        if aqi is not None:
+            details.append("AQI " + number_text(aqi))
+        missing = []
+        for unit, key, label in POLLUTANTS:
+            value = values[key]
+            if value is None:
+                self.mark_unavailable((unit,))
+                missing.append(label)
+            else:
+                self.update(unit, 0, number_text(value))
+                details.append("%s: %s µg/m³" % (label, number_text(value)))
+        if missing:
+            details.append(("Indisponibil: " if ro else "Unavailable: ") + ", ".join(missing))
+        stamp_text = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        details.append(("Ora datelor: " if ro else "Data time: ") + stamp_text)
+        details.append(("Estimare" if ro else "Model estimate") + " | Open-Meteo / CAMS ENSEMBLE")
+        self.update(9, 0, " | ".join(details))
+
+    def onHeartbeat(self):
+        if not self.enabled:
+            return
+        if self.last_sample is not None and time.time() - self.last_sample > max(7200, self.interval + 3600):
+            self.mark_unavailable()
+        if self.pending:
+            if time.monotonic() - self.started_at > 30:
+                self.fail("Timp de așteptare depășit / Request timeout")
+        elif time.monotonic() >= self.next_poll:
+            self.request()
+
+    def onTimeout(self, connection):
+        if connection is self.connection and self.pending:
+            self.fail("Timp de așteptare depășit / Request timeout")
+
+    def onDisconnect(self, connection):
+        if connection is self.connection and self.pending:
+            self.fail("Conexiune închisă fără răspuns / Disconnected without response")
+
+    def onStop(self):
+        self.enabled = False
+        self.close_connection()
+
+
+_plugin = BasePlugin()
+
+
+def onStart():
+    _plugin.onStart()
+
+
+def onConnect(Connection, Status, Description):
+    _plugin.onConnect(Connection, Status, Description)
+
+
+def onMessage(Connection, Data):
+    _plugin.onMessage(Connection, Data)
+
+
+def onHeartbeat():
+    _plugin.onHeartbeat()
+
+
+def onTimeout(Connection):
+    _plugin.onTimeout(Connection)
+
+
+def onDisconnect(Connection):
+    _plugin.onDisconnect(Connection)
+
+
+def onStop():
+    _plugin.onStop()
