@@ -1,12 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.0" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
+<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.1" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
     <description>
         <h2>Calitatea aerului în Europa / Air Quality Europe</h2>
         <p>AQI european și poluanți estimați de modelul CAMS Europe prin Open-Meteo. Nu sunt măsurători de la o stație locală.</p>
         <p>Introduceți ambele coordonate sau lăsați ambele câmpuri goale pentru locația din Domoticz. Fără cheie API, pentru utilizare necomercială.</p>
-        <p>European AQI and pollutant concentrations are estimates from CAMS Europe via Open-Meteo, rather than local station measurements.</p>
-        <p>Enter both coordinates or leave both blank to use the Domoticz location. No API key is required for non-commercial use.</p>
+    <p>European AQI and pollutant estimates from CAMS Europe via Open-Meteo. Enter both coordinates or leave both blank to use the Domoticz location. No API key is required for non-commercial use.</p>
         <p><a href="https://github.com/blooesky/Domoticz-AirQualityEurope">GitHub: Domoticz-AirQualityEurope</a></p>
     </description>
     <params>
@@ -32,13 +31,91 @@
 import datetime
 import json
 import math
+import os
+import signal
+import tempfile
 import time
 from urllib.parse import urlencode
 
 import Domoticz
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 HOST = "air-quality-api.open-meteo.com"
+CURL = "/usr/bin/curl"
+MAX_BODY = 1024 * 1024
+REQUEST_TIMEOUT = 30
+
+
+class HttpJob:
+    """One external HTTPS request; no Python worker threads or Domoticz transport."""
+    def __init__(self, url):
+        self.output = tempfile.TemporaryFile(mode="w+b")
+        self.pid = None
+        try:
+            args = [CURL, "--disable", "--silent", "--show-error", "--fail",
+                    "--proto", "=https", "--connect-timeout", "10",
+                    "--max-time", "25", "--max-filesize", str(MAX_BODY),
+                    "--header", "Accept: application/json",
+                    "--user-agent", "Domoticz-AirQualityEurope/" + VERSION,
+                    "--", url]
+            self.pid = os.posix_spawn(CURL, args, os.environ.copy(), file_actions=[
+                (os.POSIX_SPAWN_DUP2, self.output.fileno(), 1),
+                (os.POSIX_SPAWN_OPEN, 2, os.devnull, os.O_WRONLY, 0),
+                (os.POSIX_SPAWN_OPEN, 0, os.devnull, os.O_RDONLY, 0),
+            ])
+        except BaseException:
+            self.output.close()
+            raise
+
+    def poll(self):
+        if self.pid is None:
+            raise RuntimeError("HTTP job already completed")
+        try:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+        except ChildProcessError:
+            self.pid = None
+            self.output.close()
+            raise RuntimeError("HTTP child status unavailable")
+        if not pid:
+            return None
+        self.pid = None
+        try:
+            code = os.waitstatus_to_exitcode(status)
+            if code:
+                raise RuntimeError("curl exit code %s" % code)
+            self.output.seek(0)
+            body = self.output.read(MAX_BODY + 1)
+            if len(body) > MAX_BODY:
+                raise ValueError("Response too large")
+            return body
+        finally:
+            self.output.close()
+
+    def close(self):
+        try:
+            if self.pid is not None:
+                # Check ownership before signaling; a completed child may have
+                # been reaped by the hosting application.
+                try:
+                    pid, _ = os.waitpid(self.pid, os.WNOHANG)
+                except ChildProcessError:
+                    pid = self.pid
+                if pid:
+                    self.pid = None
+                    return
+                try:
+                    os.kill(self.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                # Reap the killed child; never wait for network completion.
+                try:
+                    os.waitpid(self.pid, 0)
+                except ChildProcessError:
+                    pass
+                self.pid = None
+        finally:
+            self.output.close()
+
 # Stable unit IDs: do not reorder when adding sensors.
 POLLUTANTS = (
     (3, "pm2_5", "PM2.5"),
@@ -122,7 +199,8 @@ def parse_current(payload, now):
     values = {}
     for key in VARIABLES:
         value = valid_number(current.get(key))
-        unit = units.get(key, "").replace("μ", "µ")
+        unit = units.get(key)
+        unit = unit.replace("μ", "µ") if isinstance(unit, str) else ""
         expected = "EAQI" if key == "european_aqi" else "µg/m³"
         values[key] = value if unit == expected else None
     if not any(value is not None for value in values.values()):
@@ -132,7 +210,7 @@ def parse_current(payload, now):
 
 class BasePlugin:
     def __init__(self):
-        self.connection = None
+        self.job = None
         self.pending = False
         self.started_at = 0
         self.next_poll = 0
@@ -199,18 +277,14 @@ class BasePlugin:
             if device is not None and not device.TimedOut:
                 device.Update(nValue=device.nValue, sValue=device.sValue, TimedOut=1, SuppressTriggers=True)
 
-    def close_connection(self):
-        connection = self.connection
-        self.connection = None
+    def close_job(self):
+        job, self.job = self.job, None
         self.pending = False
-        if connection is not None:
-            try:
-                connection.Disconnect()
-            except Exception:
-                pass
+        if job is not None:
+            job.close()
 
     def fail(self, message):
-        self.close_connection()
+        self.close_job()
         self.mark_unavailable()
         self.failures += 1
         delay = min(self.interval, 300 * (2 ** min(self.failures - 1, 4)))
@@ -233,45 +307,21 @@ class BasePlugin:
                 "current": ",".join(VARIABLES), "domains": "cams_europe",
                 "timeformat": "unixtime", "timezone": "GMT",
             })
-            self.path = "/v1/air-quality?" + query
+            self.job = HttpJob("https://" + HOST + "/v1/air-quality?" + query)
             self.pending = True
             self.started_at = time.monotonic()
-            self.connection = Domoticz.Connection(
-                Name="CAMS Europe", Transport="TCP/IP", Protocol="HTTPS", Address=HOST, Port="443")
-            self.connection.Connect(Timeout=20000)
         except Exception as exc:
             self.fail(str(exc))
 
-    def onConnect(self, connection, status, description):
-        if connection is not self.connection or not self.pending:
-            return
-        if status != 0:
-            self.fail("Conectare eșuată / Connection failed: %s" % description)
-            return
+    def collect(self):
         try:
-            connection.Send({"Verb": "GET", "URL": self.path, "Headers": {
-                "Host": HOST, "Accept": "application/json", "Accept-Encoding": "identity",
-                "User-Agent": "Domoticz-AirQualityEurope/" + VERSION, "Connection": "close",
-            }})
-        except Exception as exc:
-            self.fail(str(exc))
-
-    def onMessage(self, connection, data):
-        if connection is not self.connection or not self.pending:
-            return
-        try:
-            status = str(data.get("Status", ""))
-            if status != "200":
-                raise ValueError("HTTP " + status)
-            body = data.get("Data", b"")
-            if len(body) > 1024 * 1024:
-                raise ValueError("Răspuns prea mare / Response too large")
-            if isinstance(body, bytes):
-                body = body.decode("utf-8")
+            body = self.job.poll()
+            if body is None:
+                return
+            self.close_job()
             stamp, values = parse_current(json.loads(body), time.time())
             self.apply_values(stamp, values)
             self.last_sample = stamp
-            self.close_connection()
             if self.failures:
                 Domoticz.Log("Air Quality Europe: conexiune restabilită / Connection restored")
             self.failures = 0
@@ -320,22 +370,16 @@ class BasePlugin:
         if self.last_sample is not None and time.time() - self.last_sample > max(7200, self.interval + 3600):
             self.mark_unavailable()
         if self.pending:
-            if time.monotonic() - self.started_at > 30:
+            if time.monotonic() - self.started_at > REQUEST_TIMEOUT:
                 self.fail("Timp de așteptare depășit / Request timeout")
+            else:
+                self.collect()
         elif time.monotonic() >= self.next_poll:
             self.request()
 
-    def onTimeout(self, connection):
-        if connection is self.connection and self.pending:
-            self.fail("Timp de așteptare depășit / Request timeout")
-
-    def onDisconnect(self, connection):
-        if connection is self.connection and self.pending:
-            self.fail("Conexiune închisă fără răspuns / Disconnected without response")
-
     def onStop(self):
         self.enabled = False
-        self.close_connection()
+        self.close_job()
 
 
 _plugin = BasePlugin()
@@ -345,24 +389,8 @@ def onStart():
     _plugin.onStart()
 
 
-def onConnect(Connection, Status, Description):
-    _plugin.onConnect(Connection, Status, Description)
-
-
-def onMessage(Connection, Data):
-    _plugin.onMessage(Connection, Data)
-
-
 def onHeartbeat():
     _plugin.onHeartbeat()
-
-
-def onTimeout(Connection):
-    _plugin.onTimeout(Connection)
-
-
-def onDisconnect(Connection):
-    _plugin.onDisconnect(Connection)
 
 
 def onStop():
