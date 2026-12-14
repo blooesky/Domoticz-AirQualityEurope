@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.1" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
+<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.2" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
     <description>
         <h2>Calitatea aerului în Europa / Air Quality Europe</h2>
         <p>AQI european și poluanți estimați de modelul CAMS Europe prin Open-Meteo. Nu sunt măsurători de la o stație locală.</p>
@@ -39,7 +39,7 @@ from urllib.parse import urlencode
 
 import Domoticz
 
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 HOST = "air-quality-api.open-meteo.com"
 CURL = "/usr/bin/curl"
 MAX_BODY = 1024 * 1024
@@ -205,6 +205,8 @@ def parse_current(payload, now):
         values[key] = value if unit == expected else None
     if not any(value is not None for value in values.values()):
         raise ValueError("Nu există valori disponibile pentru coordonate / No data available for coordinates")
+    if all(value == 0 for value in values.values()):
+        raise ValueError("Citire respinsă: AQI și toți poluanții sunt zero / Rejected all-zero air quality sample")
     return stamp, values
 
 
