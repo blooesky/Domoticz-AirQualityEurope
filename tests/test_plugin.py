@@ -101,12 +101,30 @@ class PluginTests(unittest.TestCase):
         for key in p.VARIABLES:
             data['current'][key] = 0
         self.deliver(data)
+        self.assertIn("domains=cams_global", self.plugin.job.url)
+        self.deliver(data)
         self.assertEqual(previous, [d.sValue for d in p.Devices.values()])
         self.assertTrue(all(d.TimedOut for d in p.Devices.values()))
         self.assertEqual(self.plugin.failures, 1)
         self.plugin.request()
         self.deliver()
         self.assertFalse(any(d.TimedOut for d in p.Devices.values()))
+
+    def test_global_fallback_then_europe(self):
+        self.plugin.onStart()
+        data = payload()
+        data["current"].update(dict.fromkeys(p.VARIABLES, 0))
+        self.deliver(data)
+        self.assertIn("domains=cams_global", self.plugin.job.url)
+        data["current"].update(dict(zip(p.VARIABLES, [28, 8.8, 9.2, 9.3, 50, 2.1, 234])))
+        self.deliver(data)
+        self.assertIn("CAMS Global", p.Devices[9].sValue)
+        self.assertEqual(p.Devices[2].sValue, "28")
+        self.plugin.next_poll = 0
+        self.plugin.onHeartbeat()
+        self.assertIn("domains=cams_europe", self.plugin.job.url)
+        self.deliver()
+        self.assertIn("CAMS Europe", p.Devices[9].sValue)
 
     def test_coordinates(self):
         self.assertEqual(p.coordinates({'Mode1': '44,43', 'Mode2': '26,1'}, {}), (44.43, 26.1))

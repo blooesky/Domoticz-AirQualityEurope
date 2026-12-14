@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 """
-<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.2" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
+<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.3" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
     <description>
         <h2>Calitatea aerului în Europa / Air Quality Europe</h2>
         <p>AQI european și poluanți estimați de modelul CAMS Europe prin Open-Meteo. Nu sunt măsurători de la o stație locală.</p>
         <p>Introduceți ambele coordonate sau lăsați ambele câmpuri goale pentru locația din Domoticz. Fără cheie API, pentru utilizare necomercială.</p>
     <p>European AQI and pollutant estimates from CAMS Europe via Open-Meteo. Enter both coordinates or leave both blank to use the Domoticz location. No API key is required for non-commercial use.</p>
         <p><a href="https://github.com/blooesky/Domoticz-AirQualityEurope">GitHub: Domoticz-AirQualityEurope</a></p>
+        <p>Dacă toate valorile sunt zero, se încearcă CAMS Global. / If all values are zero, the plugin tries CAMS Global.</p>
     </description>
     <params>
         <param field="Mode1" label="Latitudine / Latitude (gol / blank = Domoticz)" width="220px" required="false" default=""/>
@@ -39,7 +40,7 @@ from urllib.parse import urlencode
 
 import Domoticz
 
-VERSION = "1.0.2"
+VERSION = "1.0.3"
 HOST = "air-quality-api.open-meteo.com"
 CURL = "/usr/bin/curl"
 MAX_BODY = 1024 * 1024
@@ -184,6 +185,10 @@ def coordinates(parameters, settings):
     return lat, lon
 
 
+class AllZeroSample(ValueError):
+    """The AQI and every pollutant are simultaneously zero."""
+
+
 def parse_current(payload, now):
     if not isinstance(payload, dict) or payload.get("error"):
         raise ValueError("Răspuns API invalid / Invalid API response")
@@ -206,7 +211,7 @@ def parse_current(payload, now):
     if not any(value is not None for value in values.values()):
         raise ValueError("Nu există valori disponibile pentru coordonate / No data available for coordinates")
     if all(value == 0 for value in values.values()):
-        raise ValueError("Citire respinsă: AQI și toți poluanții sunt zero / Rejected all-zero air quality sample")
+        raise AllZeroSample("Citire respinsă: AQI și toți poluanții sunt zero / Rejected all-zero air quality sample")
     return stamp, values
 
 
@@ -240,7 +245,7 @@ class BasePlugin:
             self.mark_unavailable()
             self.enabled = True
             self.request()
-            Domoticz.Log("Air Quality Europe v%s; refresh %s min; Open-Meteo / CAMS ENSEMBLE" % (VERSION, minutes))
+            Domoticz.Log("Air Quality Europe v%s; refresh %s min; Open-Meteo / CAMS Europe + CAMS Global" % (VERSION, minutes))
         except Exception as exc:
             self.enabled = False
             self.mark_unavailable()
@@ -295,7 +300,7 @@ class BasePlugin:
             Domoticz.Error("Air Quality Europe: %s; retry %s s" % (message, delay))
         self.error_message = message
 
-    def request(self):
+    def request(self, domain="cams_europe"):
         if self.pending or not self.enabled:
             return
         try:
@@ -304,9 +309,10 @@ class BasePlugin:
                 self.mark_unavailable()
                 self.last_sample = None
             self.location = location
+            self.domain = domain
             query = urlencode({
                 "latitude": location[0], "longitude": location[1],
-                "current": ",".join(VARIABLES), "domains": "cams_europe",
+                "current": ",".join(VARIABLES), "domains": domain,
                 "timeformat": "unixtime", "timezone": "GMT",
             })
             self.job = HttpJob("https://" + HOST + "/v1/air-quality?" + query)
@@ -321,7 +327,16 @@ class BasePlugin:
             if body is None:
                 return
             self.close_job()
-            stamp, values = parse_current(json.loads(body), time.time())
+            try:
+                stamp, values = parse_current(json.loads(body), time.time())
+            except AllZeroSample:
+                if self.domain == "cams_global":
+                    raise
+                Domoticz.Log("CAMS Europe: toate valorile zero / all values zero. Trying CAMS Global.")
+                self.request("cams_global")
+                return
+            if self.domain == "cams_global" and not any(values.values()):
+                raise ValueError("CAMS Global: date insuficiente / insufficient data")
             self.apply_values(stamp, values)
             self.last_sample = stamp
             if self.failures:
@@ -363,7 +378,8 @@ class BasePlugin:
             details.append(("Indisponibil: " if ro else "Unavailable: ") + ", ".join(missing))
         stamp_text = datetime.datetime.fromtimestamp(stamp, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         details.append(("Ora datelor: " if ro else "Data time: ") + stamp_text)
-        details.append(("Estimare" if ro else "Model estimate") + " | Open-Meteo / CAMS ENSEMBLE")
+        source = "CAMS Global" if self.domain == "cams_global" else "CAMS Europe"
+        details.append(("Estimare" if ro else "Model estimate") + " | Open-Meteo / " + source)
         self.update(9, 0, " | ".join(details))
 
     def onHeartbeat(self):
