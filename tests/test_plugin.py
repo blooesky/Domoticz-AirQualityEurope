@@ -39,17 +39,16 @@ class Device:
         self.touches += 1
 
 
-class Connection:
-    def __init__(self, **kwargs):
-        self.kwargs, self.sent, self.closed = kwargs, [], False
-
-    def Connect(self, **kwargs):
-        self.timeout = kwargs['Timeout']
-
-    def Send(self, data):
-        self.sent.append(data)
-
-    def Disconnect(self):
+class Job:
+    def __init__(self, url):
+        self.url = url
+        self.result = None
+        self.closed = False
+    def poll(self):
+        if isinstance(self.result, Exception):
+            raise self.result
+        return self.result
+    def close(self):
         self.closed = True
 
 
@@ -59,28 +58,31 @@ class PluginTests(unittest.TestCase):
         p.Parameters = {'Mode1': '44.43', 'Mode2': '26.10', 'Mode3': '60', 'Mode4': 'ro'}
         p.Settings = {}
         self.logs = []
-        p.Domoticz = types.SimpleNamespace(Device=Device, Connection=Connection,
+        p.Domoticz = types.SimpleNamespace(Device=Device,
                     Heartbeat=lambda n: None, Log=self.logs.append, Error=self.logs.append)
         self.clock = patch.object(p.time, 'time', return_value=NOW)
         self.clock.start()
+        self.jobs = patch.object(p, "HttpJob", Job)
+        self.jobs.start()
         self.plugin = p.BasePlugin()
 
     def tearDown(self):
         self.clock.stop()
+        self.jobs.stop()
 
     def deliver(self, data=None):
-        conn = self.plugin.connection
-        self.plugin.onConnect(conn, 0, '')
-        self.plugin.onMessage(conn, {'Status': '200', 'Data': json.dumps(data or payload()).encode()})
-        return conn
+        job = self.plugin.job
+        job.result = json.dumps(data or payload()).encode()
+        self.plugin.onHeartbeat()
+        return job
 
     def test_lifecycle_api_contract(self):
         self.plugin.onStart()
         self.assertEqual(set(p.Devices), set(range(1, 10)))
         self.assertTrue(all(d.TimedOut for d in p.Devices.values()))
         conn = self.deliver()
-        self.assertIn('domains=cams_europe', conn.sent[0]['URL'])
-        self.assertEqual(conn.kwargs['Protocol'], 'HTTPS')
+        self.assertIn('domains=cams_europe', conn.url)
+        self.assertTrue(conn.url.startswith('https://'))
         self.assertEqual(p.Devices[1].nValue, 2)
         self.assertEqual(p.Devices[2].sValue, '58')
         self.assertEqual(p.Devices[3].sValue, '29.5')
@@ -88,8 +90,23 @@ class PluginTests(unittest.TestCase):
         self.assertFalse(any(d.TimedOut for d in p.Devices.values()))
         self.assertIn('UTC', p.Devices[9].sValue)
         self.assertTrue(conn.closed)
-        self.plugin.onDisconnect(conn)
         self.assertEqual(self.plugin.failures, 0)
+
+    def test_all_zero_sample_preserves_values_and_recovers(self):
+        self.plugin.onStart()
+        self.deliver()
+        previous = [d.sValue for d in p.Devices.values()]
+        self.plugin.request()
+        data = payload()
+        for key in p.VARIABLES:
+            data['current'][key] = 0
+        self.deliver(data)
+        self.assertEqual(previous, [d.sValue for d in p.Devices.values()])
+        self.assertTrue(all(d.TimedOut for d in p.Devices.values()))
+        self.assertEqual(self.plugin.failures, 1)
+        self.plugin.request()
+        self.deliver()
+        self.assertFalse(any(d.TimedOut for d in p.Devices.values()))
 
     def test_coordinates(self):
         self.assertEqual(p.coordinates({'Mode1': '44,43', 'Mode2': '26,1'}, {}), (44.43, 26.1))
@@ -105,7 +122,7 @@ class PluginTests(unittest.TestCase):
         p.Parameters.update(Mode1='', Mode2='')
         self.plugin.onStart()
         self.assertTrue(self.plugin.enabled)
-        self.assertIsNone(self.plugin.connection)
+        self.assertIsNone(self.plugin.job)
         p.Settings.update(Location='44.43;26.10')
         self.plugin.next_poll = 0
         self.plugin.onHeartbeat()
@@ -146,18 +163,41 @@ class PluginTests(unittest.TestCase):
         self.plugin.onStart()
         self.deliver()
         self.plugin.request()
-        conn = self.plugin.connection
-        self.plugin.onMessage(conn, {'Status': '429', 'Data': b''})
+        conn = self.plugin.job
+        conn.result = RuntimeError('HTTP 429')
+        self.plugin.onHeartbeat()
         self.assertTrue(all(d.TimedOut for d in p.Devices.values()))
         self.assertGreater(self.plugin.next_poll, p.time.monotonic())
-        self.plugin.onMessage(conn, {'Status': '200', 'Data': json.dumps(payload()).encode()})
+        conn.result = json.dumps(payload()).encode()
+        self.plugin.onHeartbeat()
         self.assertTrue(p.Devices[2].TimedOut)
         self.plugin.request()
         self.deliver()
         self.assertFalse(p.Devices[2].TimedOut)
         self.plugin.request()
-        self.plugin.onTimeout(self.plugin.connection)
+        self.plugin.started_at -= 31
+        self.plugin.onHeartbeat()
         self.assertTrue(p.Devices[2].TimedOut)
+
+    def test_pending_does_not_duplicate_and_stop_closes(self):
+        self.plugin.onStart()
+        job = self.plugin.job
+        self.plugin.onHeartbeat()
+        self.plugin.request()
+        self.assertIs(self.plugin.job, job)
+        self.plugin.onStop()
+        self.assertTrue(job.closed)
+        self.assertIsNone(self.plugin.job)
+
+    def test_bad_json_recovery(self):
+        self.plugin.onStart()
+        self.plugin.job.result = b"{broken"
+        self.plugin.onHeartbeat()
+        self.assertEqual(self.plugin.failures, 1)
+        self.assertTrue(all(d.TimedOut for d in p.Devices.values()))
+        self.plugin.request()
+        self.deliver()
+        self.assertEqual(self.plugin.failures, 0)
 
     def test_bad_payloads(self):
         for key, value in [('time', NOW - 7201), ('time', NOW + 901), ('time', None)]:
@@ -182,11 +222,11 @@ class PluginTests(unittest.TestCase):
 
     def test_stop_and_invalid_interval(self):
         self.plugin.onStart()
-        conn = self.plugin.connection
+        conn = self.plugin.job
         self.plugin.onStop()
         self.plugin.next_poll = 0
         self.plugin.onHeartbeat()
-        self.assertIsNone(self.plugin.connection)
+        self.assertIsNone(self.plugin.job)
         self.assertTrue(conn.closed)
         p.Parameters['Mode3'] = '0'
         self.plugin = p.BasePlugin()
