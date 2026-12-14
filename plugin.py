@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="Everpro" version="1.0.3" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
+<plugin key="AirQualityEurope" name="Air Quality Europe - Open-Meteo / CAMS" author="4D" version="1.0.3" externallink="https://github.com/blooesky/Domoticz-AirQualityEurope">
     <description>
         <h2>Calitatea aerului în Europa / Air Quality Europe</h2>
         <p>AQI european și poluanți estimați de modelul CAMS Europe prin Open-Meteo. Nu sunt măsurători de la o stație locală.</p>
